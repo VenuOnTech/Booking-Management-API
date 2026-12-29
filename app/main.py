@@ -8,6 +8,8 @@ from app.routers.auth import router as auth_router
 from app.routers.services import router as services_router
 from app.routers.providers import router as providers_router
 from app.routers.appointments import router as appointments_router
+from pathlib import Path
+from fastapi.staticfiles import StaticFiles
 
 app = FastAPI(title=settings.app_name, version=settings.app_version, debug=settings.debug)
 app.include_router(auth_router)
@@ -25,3 +27,7 @@ def check_database_connection(db: Session = Depends(get_db)):
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Database unavailable"
         )
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+if FRONTEND_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")

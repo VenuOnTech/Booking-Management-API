@@ -14,6 +14,7 @@ RUN useradd --create-home --shell /bin/bash appuser
 COPY --chown=appuser:appuser alembic.ini .
 COPY --chown=appuser:appuser alembic ./alembic
 COPY --chown=appuser:appuser app ./app
+COPY --chown=appuser:appuser frontend ./frontend
 
 USER appuser
 

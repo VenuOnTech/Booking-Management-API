@@ -1,0 +1,293 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Booking Management System</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="container topbar-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">B</div>
+          <div>
+            <h1 class="brand-title">Booking System</h1>
+            <p class="brand-sub">FastAPI &middot; PostgreSQL &middot; Timezone-Safe Scheduling</p>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="health-pill" title="GET /health">
+            <span id="healthDot" class="dot"></span>
+            <span id="healthLabel">Checking API...</span>
+          </div>
+          <a class="btn btn-ghost" href="/docs" target="_blank" rel="noopener">API Docs</a>
+          <div id="authArea" class="auth-area"></div>
+        </div>
+      </div>
+    </header>
+
+    <main class="container main">
+      <nav id="tabBar" class="tabs" aria-label="Views">
+        <button id="btnTabBrowse" class="tab active" type="button">Book &amp; Browse</button>
+        <button id="btnTabAppointments" class="tab hidden" type="button">Appointments</button>
+        <button id="btnTabManage" class="tab hidden" type="button">Manage</button>
+      </nav>
+
+      <div id="globalBanner" class="banner hidden" role="status" aria-live="polite"></div>
+
+      <!-- Browse & Book -->
+      <section id="panelBrowse" class="panel">
+        <div class="browse-grid">
+          <div class="stack">
+            <div class="card">
+              <div class="card-head">
+                <h2>Services</h2>
+                <span class="muted">Click a service to select it</span>
+              </div>
+              <div id="servicesList" class="item-grid">
+                <p class="muted">Loading services...</p>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Providers</h2>
+                <span class="muted">Weekly hours shown in provider timezone</span>
+              </div>
+              <div id="providersList" class="item-grid">
+                <p class="muted">Loading providers...</p>
+              </div>
+            </div>
+          </div>
+
+          <aside class="card booking-card">
+            <div class="card-head">
+              <h2>Book Appointment</h2>
+            </div>
+
+            <form id="bookingForm" class="form">
+              <div class="field">
+                <label for="bookProvider">Provider</label>
+                <select id="bookProvider" required></select>
+              </div>
+
+              <div class="field">
+                <label for="bookService">Service</label>
+                <select id="bookService" required></select>
+                <p id="serviceLinkHint" class="field-hint hidden"></p>
+              </div>
+
+              <div class="field">
+                <label for="bookStartAt">Start Date &amp; Time (local browser time)</label>
+                <input id="bookStartAt" type="datetime-local" required />
+                <p id="bookStartPreview" class="field-hint"></p>
+              </div>
+
+              <div class="field">
+                <label for="bookNotes">Notes <span class="muted">(optional)</span></label>
+                <textarea id="bookNotes" rows="3" maxlength="1000" placeholder="Any preferences or context..."></textarea>
+              </div>
+
+              <button id="btnBookSubmit" class="btn btn-primary btn-block" type="submit">
+                Book Appointment
+              </button>
+
+              <p id="bookingSignInHint" class="field-hint center hidden">
+                Sign in or create an account to confirm a booking.
+              </p>
+            </form>
+
+            <div id="bookingFeedback" class="banner hidden" role="alert"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Appointments -->
+      <section id="panelAppointments" class="panel hidden">
+        <div class="card">
+          <div class="card-head wrap">
+            <div>
+              <h2>Appointments</h2>
+              <p class="muted small">Scoped automatically to your client, provider, or admin access.</p>
+            </div>
+            <div class="controls">
+              <select id="filterStatus" aria-label="Filter by status">
+                <option value="">All statuses</option>
+                <option value="pending">pending</option>
+                <option value="confirmed">confirmed</option>
+                <option value="completed">completed</option>
+                <option value="cancelled">cancelled</option>
+              </select>
+              <button id="btnRefreshAppts" class="btn btn-ghost" type="button">Refresh</button>
+            </div>
+          </div>
+
+          <div id="apptFeedback" class="banner hidden" role="alert"></div>
+          <div id="appointmentsList" class="appt-list">
+            <p class="muted">Loading appointments...</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- Manage (Admin / Provider Owner) -->
+      <section id="panelManage" class="panel hidden">
+        <div id="manageFeedback" class="banner hidden" role="alert"></div>
+
+        <div id="adminOnlyForms" class="manage-grid hidden">
+          <div class="card">
+            <div class="card-head">
+              <h2>Add Service</h2>
+              <span class="role-badge role-admin">admin</span>
+            </div>
+            <form id="formAddService" class="form">
+              <div class="field">
+                <label for="svcName">Name</label>
+                <input id="svcName" type="text" required placeholder="Beard Trim" />
+              </div>
+              <div class="field">
+                <label for="svcDesc">Description</label>
+                <input id="svcDesc" type="text" placeholder="Quick shaping and finish" />
+              </div>
+              <div class="row-2">
+                <div class="field">
+                  <label for="svcDuration">Duration (min)</label>
+                  <input id="svcDuration" type="number" min="1" step="1" required value="30" />
+                </div>
+                <div class="field">
+                  <label for="svcPriceCents">Price (cents)</label>
+                  <input id="svcPriceCents" type="number" min="0" step="1" required value="2500" />
+                </div>
+              </div>
+              <button class="btn btn-primary" type="submit">Create Service</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Add Provider</h2>
+              <span class="role-badge role-admin">admin</span>
+            </div>
+            <form id="formAddProvider" class="form">
+              <div class="field">
+                <label for="provUserId">Existing User ID</label>
+                <input id="provUserId" type="number" min="1" step="1" required placeholder="4" />
+              </div>
+              <div class="field">
+                <label for="provBio">Bio</label>
+                <input id="provBio" type="text" required placeholder="Senior stylist" />
+              </div>
+              <div class="field">
+                <label for="provTimezone">IANA Timezone</label>
+                <input id="provTimezone" type="text" required value="Asia/Kolkata" placeholder="Asia/Kolkata" />
+              </div>
+              <button class="btn btn-primary" type="submit">Create Provider</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="manage-grid">
+          <div class="card">
+            <div class="card-head">
+              <h2>Link Service to Provider</h2>
+            </div>
+            <form id="formLinkService" class="form">
+              <div class="field">
+                <label for="linkProviderId">Provider</label>
+                <select id="linkProviderId" required></select>
+              </div>
+              <div class="field">
+                <label for="linkServiceId">Service</label>
+                <select id="linkServiceId" required></select>
+              </div>
+              <button class="btn btn-primary" type="submit">Link Service</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Add Weekly Availability</h2>
+            </div>
+            <form id="formAddAvail" class="form">
+              <div class="field">
+                <label for="availProviderId">Provider</label>
+                <select id="availProviderId" required></select>
+              </div>
+              <div class="field">
+                <label for="availDay">Day of Week (Python weekday)</label>
+                <select id="availDay" required>
+                  <option value="0">0 — Monday</option>
+                  <option value="1">1 — Tuesday</option>
+                  <option value="2" selected>2 — Wednesday</option>
+                  <option value="3">3 — Thursday</option>
+                  <option value="4">4 — Friday</option>
+                  <option value="5">5 — Saturday</option>
+                  <option value="6">6 — Sunday</option>
+                </select>
+              </div>
+              <div class="row-2">
+                <div class="field">
+                  <label for="availStart">Start Time</label>
+                  <input id="availStart" type="time" required value="09:00" />
+                </div>
+                <div class="field">
+                  <label for="availEnd">End Time</label>
+                  <input id="availEnd" type="time" required value="17:00" />
+                </div>
+              </div>
+              <button class="btn btn-primary" type="submit">Save Hours</button>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Auth Modal -->
+    <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+      <div class="modal-card">
+        <div class="modal-head">
+          <h2 id="authModalTitle">Account Access</h2>
+          <button id="btnCloseModal" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+
+        <div class="modal-tabs">
+          <button id="authTabLogin" class="modal-tab active" type="button">Sign in</button>
+          <button id="authTabRegister" class="modal-tab" type="button">Register</button>
+        </div>
+
+        <div id="authError" class="banner banner-error hidden" role="alert"></div>
+
+        <form id="formLogin" class="form">
+          <div class="field">
+            <label for="loginEmail">Email</label>
+            <input id="loginEmail" type="email" autocomplete="email" required placeholder="alice@example.com" />
+          </div>
+          <div class="field">
+            <label for="loginPassword">Password</label>
+            <input id="loginPassword" type="password" autocomplete="current-password" required placeholder="password123" />
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">Sign in</button>
+        </form>
+
+        <form id="formRegister" class="form hidden">
+          <div class="field">
+            <label for="regName">Full Name</label>
+            <input id="regName" type="text" autocomplete="name" required placeholder="Jane Doe" />
+          </div>
+          <div class="field">
+            <label for="regEmail">Email</label>
+            <input id="regEmail" type="email" autocomplete="email" required placeholder="jane@example.com" />
+          </div>
+          <div class="field">
+            <label for="regPassword">Password</label>
+            <input id="regPassword" type="password" autocomplete="new-password" minlength="8" required placeholder="At least 8 characters" />
+          </div>
+          <button class="btn btn-primary btn-block" type="submit">Create Account</button>
+        </form>
+      </div>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
