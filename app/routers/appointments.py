@@ -380,6 +380,49 @@ def create_appointment(
         now=now,
     )
 
+    # FOR UPDATE serializes bookings/reschedules/overrides/timezone updates per
+    # provider so buffer_minutes checks and guards cannot race.
+    provider = db.scalar(
+        select(Provider)
+        .where(Provider.id == appointment_in.provider_id)
+        .with_for_update()
+    )
+    if provider is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Provider not found.",
+        )
+
+    # Re-check Idempotency-Key under the Provider lock so concurrent retries
+    # replay 201 instead of tripping active_pending, is_active, or buffer checks.
+    if idem_key is not None and req_hash is not None:
+        replayed = db.scalar(
+            select(IdempotencyKey).where(
+                IdempotencyKey.user_id == current_user.id,
+                IdempotencyKey.key == idem_key,
+            )
+        )
+        if replayed is not None:
+            replayed_hash = replayed.request_hash
+            replayed_status = replayed.status_code
+            replayed_body = replayed.response_body
+            db.rollback()
+            if replayed_hash != req_hash:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Idempotency key reused with a different request payload.",
+                )
+            return JSONResponse(
+                status_code=replayed_status,
+                content=replayed_body,
+            )
+
+    if not provider.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Provider is not accepting appointments.",
+        )
+
     active_pending = (
         db.scalar(
             select(func.count(Appointment.id)).where(
@@ -400,23 +443,6 @@ def create_appointment(
                 f"Maximum of {settings.max_pending_per_client} pending bookings allowed. "
                 "Wait for confirmation or cancel an existing hold."
             ),
-        )
-
-    # FOR SHARE locks prevent concurrent deactivation/unlinking between SELECT and INSERT
-    provider = db.scalar(
-        select(Provider)
-        .where(Provider.id == appointment_in.provider_id)
-        .with_for_update(read=True)
-    )
-    if provider is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Provider not found.",
-        )
-    if not provider.is_active:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Provider is not accepting appointments.",
         )
 
     service = db.scalar(
@@ -576,10 +602,11 @@ def reschedule_appointment(
     now = datetime.now(UTC)
     _validate_booking_window(reschedule_in.start_at, now)
 
+    # FOR UPDATE serializes concurrent bookings/reschedules per provider for buffer_minutes
     provider = db.scalar(
         select(Provider)
         .where(Provider.id == appointment.provider_id)
-        .with_for_update(read=True)
+        .with_for_update()
     )
     if provider is None or not provider.is_active:
         raise HTTPException(

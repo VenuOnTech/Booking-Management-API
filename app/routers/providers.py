@@ -175,6 +175,21 @@ def update_provider(
                 ),
             )
 
+    if (
+        "timezone" in updates
+        and updates["timezone"] != provider.timezone
+        and not force
+    ):
+        upcoming = _count_upcoming_for_provider(db, provider_id)
+        if upcoming > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Provider has {upcoming} upcoming appointment(s); changing timezone "
+                    "shifts recurring availability windows. Pass ?force=true to update anyway."
+                ),
+            )
+
     if not updates:
         return provider
 
@@ -242,7 +257,12 @@ def add_service_to_provider(
     provider = _get_provider_or_404(db, provider_id)
     _ensure_admin_or_owner(provider, current_user)
 
-    service = db.get(Service, service_id)
+    # FOR SHARE prevents a concurrent deactivate_service between check and commit
+    service = db.scalar(
+        select(Service)
+        .where(Service.id == service_id)
+        .with_for_update(read=True)
+    )
     if service is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -366,11 +386,7 @@ def create_availability_rule(
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                "Availability rule violated a database constraint. "
-                "If creating an overnight shift (end_time < start_time), "
-                "drop the existing end_time > start_time CHECK constraint via Alembic first."
-            ),
+            detail="Availability rule violated a database constraint.",
         ) from exc
     db.refresh(rule)
     return rule
@@ -469,11 +485,38 @@ def list_provider_overrides(
 def create_provider_override(
     provider_id: int,
     override_in: AvailabilityOverrideCreate,
+    force: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> AvailabilityOverride:
-    provider = _get_provider_or_404(db, provider_id)
+    provider = _get_provider_or_404(db, provider_id, for_update=True)
     _ensure_admin_or_owner(provider, current_user)
+
+    if not override_in.is_available and not force:
+        now = datetime.now(UTC)
+        conflict_start = max(override_in.start_at, now)
+        if conflict_start < override_in.end_at:
+            overlapping = (
+                db.scalar(
+                    select(func.count(Appointment.id)).where(
+                        Appointment.provider_id == provider_id,
+                        Appointment.status.in_(
+                            (AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED)
+                        ),
+                        Appointment.start_at < override_in.end_at,
+                        Appointment.end_at > conflict_start,
+                    )
+                )
+                or 0
+            )
+            if overlapping > 0:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"{overlapping} upcoming appointment(s) overlap this blocked override. "
+                        "Pass ?force=true to block this time anyway."
+                    ),
+                )
 
     ov = AvailabilityOverride(provider_id=provider_id, **override_in.model_dump())
     db.add(ov)

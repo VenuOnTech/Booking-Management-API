@@ -4,9 +4,11 @@ from datetime import datetime, time, timedelta
 from threading import Barrier
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, func, select
 
+from app.core.config import settings
 from app.core.database import SessionLocal
 from app.core.security import create_access_token, hash_password
 from app.main import app
@@ -183,5 +185,40 @@ def test_concurrent_idempotency_key_creates_single_booking() -> None:
             )
             assert appt_count == 1
             assert idem_count == 1
+    finally:
+        _cleanup_scenario(data)
+
+def test_concurrent_buffer_allows_only_one_adjacent_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "buffer_minutes", 15)
+    data = _create_committed_scenario(2)
+    t0 = datetime.fromisoformat(_next_wednesday_iso(10))
+    slots = [t0.isoformat(), (t0 + timedelta(minutes=30)).isoformat()]
+    barrier = Barrier(2)
+
+    def book(args: tuple[str, str]) -> int:
+        token, slot = args
+        with TestClient(app) as c:
+            barrier.wait()
+            resp = c.post(
+                "/appointments",
+                json={
+                    "provider_id": data["provider_id"],
+                    "service_id": data["service_id"],
+                    "start_at": slot,
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            return resp.status_code
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(
+                pool.map(book, zip(data["client_tokens"], slots, strict=True))
+            )
+
+        assert statuses.count(201) == 1, statuses
+        assert statuses.count(409) == 1, statuses
     finally:
         _cleanup_scenario(data)
