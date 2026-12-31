@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
@@ -47,12 +47,12 @@ def register(
 
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Email is already registered.",
-        )
+        ) from exc
 
     db.refresh(user)
     return user
@@ -72,7 +72,7 @@ def login(
         detail="Invalid email or password.",
         headers={"WWW-Authenticate": "Bearer"},
     )
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     user = db.scalar(select(User).where(User.email == email).with_for_update())
 
@@ -80,6 +80,7 @@ def login(
         verify_password(form_data.password, DUMMY_PASSWORD_HASH)
         raise invalid_exc
 
+    reset_lockout = False
     if user.locked_until is not None:
         if user.locked_until > now:
             verify_password(form_data.password, DUMMY_PASSWORD_HASH)
@@ -87,6 +88,7 @@ def login(
         # Lockout expired — reset counters before evaluating this attempt
         user.failed_login_attempts = 0
         user.locked_until = None
+        reset_lockout = True
 
     if not verify_password(form_data.password, user.hashed_password):
         user.failed_login_attempts += 1
@@ -101,7 +103,7 @@ def login(
             detail="Account is inactive.",
         )
 
-    if user.failed_login_attempts != 0 or user.locked_until is not None:
+    if reset_lockout or user.failed_login_attempts != 0 or user.locked_until is not None:
         user.failed_login_attempts = 0
         user.locked_until = None
         db.commit()

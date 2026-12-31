@@ -24,7 +24,7 @@ from app.routers.services import router as services_router
 
 app = FastAPI(title=settings.app_name, version=settings.app_version, debug=settings.debug)
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
 
 api_logger = logging.getLogger("api")
 if not api_logger.handlers:

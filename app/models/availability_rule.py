@@ -1,6 +1,8 @@
 from datetime import datetime, time
+
 from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Integer, Time, func, text
 from sqlalchemy.orm import Mapped, mapped_column
+
 from app.core.database import Base
 
 

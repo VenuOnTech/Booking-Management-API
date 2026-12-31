@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select
@@ -27,11 +27,11 @@ def resolve_local_bound(
     """
     naive = datetime.combine(day, t)
     dt0 = naive.replace(tzinfo=tz, fold=0)
-    if dt0.astimezone(timezone.utc).astimezone(tz).replace(tzinfo=None) != naive:
+    if dt0.astimezone(UTC).astimezone(tz).replace(tzinfo=None) != naive:
         return None
     if pick_later:
         dt1 = naive.replace(tzinfo=tz, fold=1)
-        if dt1.astimezone(timezone.utc) > dt0.astimezone(timezone.utc):
+        if dt1.astimezone(UTC) > dt0.astimezone(UTC):
             return dt1
     return dt0
 
@@ -51,8 +51,8 @@ def rule_interval_utc(
     end_local = resolve_local_bound(end_date, rule.end_time, tz, pick_later=True)
     if start_local is None or end_local is None:
         return None
-    start_utc = start_local.astimezone(timezone.utc)
-    end_utc = end_local.astimezone(timezone.utc)
+    start_utc = start_local.astimezone(UTC)
+    end_utc = end_local.astimezone(UTC)
     return (start_utc, end_utc) if end_utc > start_utc else None
 
 
@@ -63,8 +63,8 @@ def fits_rule(
     tz: ZoneInfo,
 ) -> bool:
     """Check whether a UTC interval lies completely inside one rule (overnight & DST safe)."""
-    start_utc = start_at.astimezone(timezone.utc)
-    end_utc = end_at.astimezone(timezone.utc)
+    start_utc = start_at.astimezone(UTC)
+    end_utc = end_at.astimezone(UTC)
     local_start_date = start_utc.astimezone(tz).date()
     for offset in (-1, 0, 1):
         win = rule_interval_utc(local_start_date + timedelta(days=offset), rule, tz)
@@ -134,8 +134,8 @@ def build_open_intervals(
     blocked: list[Interval] = []
     for ov in overrides:
         ov_range = (
-            ov.start_at.astimezone(timezone.utc),
-            ov.end_at.astimezone(timezone.utc),
+            ov.start_at.astimezone(UTC),
+            ov.end_at.astimezone(UTC),
         )
         if ov_range[1] <= ov_range[0]:
             continue
@@ -153,8 +153,8 @@ def is_within_open_intervals(
     end_at: datetime,
     open_intervals: list[Interval],
 ) -> bool:
-    s_utc = start_at.astimezone(timezone.utc)
-    e_utc = end_at.astimezone(timezone.utc)
+    s_utc = start_at.astimezone(UTC)
+    e_utc = end_at.astimezone(UTC)
     return any(o_start <= s_utc and e_utc <= o_end for o_start, o_end in open_intervals)
 
 
@@ -164,12 +164,12 @@ def overlaps_busy_with_buffer(
     busy_appointments: list[Appointment],
     buffer_minutes: int,
 ) -> bool:
-    s_utc = start_at.astimezone(timezone.utc)
-    e_utc = end_at.astimezone(timezone.utc)
+    s_utc = start_at.astimezone(UTC)
+    e_utc = end_at.astimezone(UTC)
     buf = timedelta(minutes=max(0, buffer_minutes))
     for appt in busy_appointments:
-        b_start = appt.start_at.astimezone(timezone.utc) - buf
-        b_end = appt.end_at.astimezone(timezone.utc) + buf
+        b_start = appt.start_at.astimezone(UTC) - buf
+        b_end = appt.end_at.astimezone(UTC) + buf
         if s_utc < b_end and b_start < e_utc:
             return True
     return False
@@ -190,24 +190,24 @@ def compute_available_slots(
     max_booking_horizon_days: int,
 ) -> list[dict]:
     day_start_utc = datetime.combine(target_date, time.min, tzinfo=tz).astimezone(
-        timezone.utc
+        UTC
     )
     day_end_utc = datetime.combine(
         target_date + timedelta(days=1), time.min, tzinfo=tz
-    ).astimezone(timezone.utc)
+    ).astimezone(UTC)
 
     duration = timedelta(minutes=duration_minutes)
     step = timedelta(minutes=max(5, step_minutes))
     buf = timedelta(minutes=max(0, buffer_minutes))
-    earliest = now.astimezone(timezone.utc) + timedelta(minutes=min_lead_time_minutes)
-    latest = now.astimezone(timezone.utc) + timedelta(days=max_booking_horizon_days)
+    earliest = now.astimezone(UTC) + timedelta(minutes=min_lead_time_minutes)
+    latest = now.astimezone(UTC) + timedelta(days=max_booking_horizon_days)
 
     open_intervals = build_open_intervals(target_date, tz, rules, overrides)
     busy_padded = merge_intervals(
         [
             (
-                a.start_at.astimezone(timezone.utc) - buf,
-                a.end_at.astimezone(timezone.utc) + buf,
+                a.start_at.astimezone(UTC) - buf,
+                a.end_at.astimezone(UTC) + buf,
             )
             for a in busy_appointments
         ]
@@ -267,7 +267,7 @@ def expire_pending_appointments(
     now: datetime | None = None,
 ) -> int:
     """Cancel expired pending holds (using SKIP LOCKED to avoid contention/deadlocks)."""
-    cutoff = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff = (now or datetime.now(UTC)).astimezone(UTC)
     stmt = (
         select(Appointment)
         .where(

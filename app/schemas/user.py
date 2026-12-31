@@ -1,6 +1,9 @@
 from datetime import datetime
-from pydantic import BaseModel, EmailStr, ConfigDict, Field
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
 from app.models.user import UserRole
+
 
 class UserCreate(BaseModel):
     model_config = ConfigDict(from_attributes=True)

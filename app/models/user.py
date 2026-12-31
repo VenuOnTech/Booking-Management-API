@@ -1,8 +1,11 @@
 from datetime import datetime
 from enum import StrEnum
-from sqlalchemy import Boolean, DateTime, Enum, String, func, text, CheckConstraint, Integer
+
+from sqlalchemy import Boolean, CheckConstraint, DateTime, Enum, Integer, String, func, text
 from sqlalchemy.orm import Mapped, mapped_column
+
 from app.core.database import Base
+
 
 class UserRole(StrEnum):
     CLIENT = "client"

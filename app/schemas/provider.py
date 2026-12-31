@@ -1,4 +1,4 @@
-from datetime import datetime, time, timezone
+from datetime import UTC, datetime, time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -107,7 +107,7 @@ class AvailabilityOverrideCreate(BaseModel):
             raise ValueError(
                 "Timestamps must include a timezone offset (e.g. 'Z' or '+05:30')."
             )
-        return value.astimezone(timezone.utc)
+        return value.astimezone(UTC)
 
     @model_validator(mode="after")
     def check_order(self) -> "AvailabilityOverrideCreate":

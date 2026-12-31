@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -10,7 +10,7 @@ def _require_tz_utc(value: datetime) -> datetime:
         raise ValueError(
             "start_at must include a timezone offset (e.g. 'Z' or '+05:30')."
         )
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 class AppointmentCreate(BaseModel):

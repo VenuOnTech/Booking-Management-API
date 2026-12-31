@@ -1,4 +1,4 @@
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -63,7 +63,7 @@ def _ensure_admin_or_owner(provider: Provider, current_user: User) -> None:
 def _count_upcoming_for_provider(
     db: Session, provider_id: int, *, service_id: int | None = None
 ) -> int:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     stmt = select(func.count(Appointment.id)).where(
         Appointment.provider_id == provider_id,
         Appointment.end_at > now,
@@ -128,12 +128,12 @@ def create_provider(
 
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Provider profile already exists for this user.",
-        )
+        ) from exc
 
     db.refresh(provider)
     return provider
@@ -267,12 +267,12 @@ def add_service_to_provider(
     db.add(link)
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Provider already offers this service.",
-        )
+        ) from exc
 
     db.refresh(link)
     return link
@@ -362,7 +362,7 @@ def create_availability_rule(
     db.add(rule)
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -371,7 +371,7 @@ def create_availability_rule(
                 "If creating an overnight shift (end_time < start_time), "
                 "drop the existing end_time > start_time CHECK constraint via Alembic first."
             ),
-        )
+        ) from exc
     db.refresh(rule)
     return rule
 
@@ -405,7 +405,7 @@ def deactivate_availability_rule(
         )
 
     if rule.is_active and not force:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         tz = ZoneInfo(provider.timezone)
         upcoming_rows = list(
             db.scalars(
@@ -452,11 +452,11 @@ def list_provider_overrides(
     if from_at is not None:
         if from_at.tzinfo is None or from_at.utcoffset() is None:
             raise HTTPException(status_code=422, detail="from_at must include a timezone offset.")
-        stmt = stmt.where(AvailabilityOverride.end_at > from_at.astimezone(timezone.utc))
+        stmt = stmt.where(AvailabilityOverride.end_at > from_at.astimezone(UTC))
     if to_at is not None:
         if to_at.tzinfo is None or to_at.utcoffset() is None:
             raise HTTPException(status_code=422, detail="to_at must include a timezone offset.")
-        stmt = stmt.where(AvailabilityOverride.start_at < to_at.astimezone(timezone.utc))
+        stmt = stmt.where(AvailabilityOverride.start_at < to_at.astimezone(UTC))
     stmt = stmt.order_by(AvailabilityOverride.start_at.asc())
     return list(db.scalars(stmt).all())
 
@@ -542,16 +542,16 @@ def list_available_slots(
             detail="Provider does not offer this service.",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     expire_pending_appointments(db, provider_id=provider.id, now=now)
 
     tz = ZoneInfo(provider.timezone)
     window_start = datetime.combine(
         target_date - timedelta(days=1), time.min, tzinfo=tz
-    ).astimezone(timezone.utc)
+    ).astimezone(UTC)
     window_end = datetime.combine(
         target_date + timedelta(days=2), time.min, tzinfo=tz
-    ).astimezone(timezone.utc)
+    ).astimezone(UTC)
 
     rules = list(
         db.scalars(

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select
@@ -24,7 +24,7 @@ NON_NULLABLE_UPDATE_FIELDS = (
 
 
 def _count_upcoming_for_service(db: Session, service_id: int) -> int:
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     return (
         db.scalar(
             select(func.count(Appointment.id)).where(
@@ -83,12 +83,12 @@ def create_service(
     db.add(service)
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Service name already exists.",
-        )
+        ) from exc
 
     db.refresh(service)
     return service
@@ -138,12 +138,12 @@ def update_service(
 
     try:
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Service name already exists.",
-        )
+        ) from exc
 
     db.refresh(service)
     return service

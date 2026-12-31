@@ -1,7 +1,10 @@
-from sqlalchemy import ForeignKey, DateTime, func
-from sqlalchemy.orm import Mapped, mapped_column
-from app.core.database import Base
 from datetime import datetime
+
+from sqlalchemy import DateTime, ForeignKey, func
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.database import Base
+
 
 class ProviderService(Base):
     __tablename__ = "provider_services"

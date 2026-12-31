@@ -1,7 +1,7 @@
 import base64
 import hashlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -94,7 +94,7 @@ def _ensure_appointment_access(
 
 
 def _encode_cursor(start_at: datetime, appointment_id: int) -> str:
-    raw = f"{start_at.astimezone(timezone.utc).isoformat()}|{appointment_id}"
+    raw = f"{start_at.astimezone(UTC).isoformat()}|{appointment_id}"
     return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
 
 
@@ -105,7 +105,7 @@ def _decode_cursor(cursor: str) -> tuple[datetime, int]:
         dt = datetime.fromisoformat(ts_str)
         if dt.tzinfo is None or dt.utcoffset() is None:
             raise ValueError("Missing timezone")
-        return dt.astimezone(timezone.utc), int(id_str)
+        return dt.astimezone(UTC), int(id_str)
     except Exception as exc:
         raise HTTPException(
             status_code=422,
@@ -118,7 +118,7 @@ def _hash_create_payload(appointment_in: AppointmentCreate) -> str:
         {
             "provider_id": appointment_in.provider_id,
             "service_id": appointment_in.service_id,
-            "start_at": appointment_in.start_at.astimezone(timezone.utc).isoformat(),
+            "start_at": appointment_in.start_at.astimezone(UTC).isoformat(),
             "notes": appointment_in.notes,
         },
         sort_keys=True,
@@ -253,12 +253,12 @@ def list_appointments(
     if from_at is not None:
         if from_at.tzinfo is None or from_at.utcoffset() is None:
             raise HTTPException(status_code=422, detail="from_at must include a timezone offset.")
-        stmt = stmt.where(Appointment.start_at >= from_at.astimezone(timezone.utc))
+        stmt = stmt.where(Appointment.start_at >= from_at.astimezone(UTC))
 
     if to_at is not None:
         if to_at.tzinfo is None or to_at.utcoffset() is None:
             raise HTTPException(status_code=422, detail="to_at must include a timezone offset.")
-        stmt = stmt.where(Appointment.start_at <= to_at.astimezone(timezone.utc))
+        stmt = stmt.where(Appointment.start_at <= to_at.astimezone(UTC))
 
     if cursor is not None:
         cursor_start, cursor_id = _decode_cursor(cursor)
@@ -281,7 +281,10 @@ def list_appointments(
         if has_more and page_rows
         else None
     )
-    return AppointmentPage(items=page_rows, next_cursor=next_cursor)
+    return AppointmentPage(
+        items=[AppointmentRead.model_validate(row) for row in page_rows],
+        next_cursor=next_cursor,
+    )
 
 
 @router.get("/{appointment_id}", response_model=AppointmentRead)
@@ -366,7 +369,7 @@ def create_appointment(
                 content=existing_idem.response_body,
             )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     _validate_booking_window(appointment_in.start_at, now)
 
     # Free stale pending holds before checking cap or inserting
@@ -509,7 +512,7 @@ def create_appointment(
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail="Idempotency key reused with a different request payload.",
-                    )
+                    ) from exc
                 return JSONResponse(
                     status_code=replayed.status_code,
                     content=replayed.response_body,
@@ -519,11 +522,11 @@ def create_appointment(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This time slot overlaps with an existing appointment.",
-            )
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Appointment could not be created due to a constraint conflict.",
-        )
+        ) from exc
 
     db.refresh(appointment)
     background_tasks.add_task(
@@ -570,7 +573,7 @@ def reschedule_appointment(
             detail=f"Cannot reschedule an appointment with status '{appointment.status}'.",
         )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     _validate_booking_window(reschedule_in.start_at, now)
 
     provider = db.scalar(
@@ -616,7 +619,7 @@ def reschedule_appointment(
     appointment.end_at = new_end
 
     reason = (
-        f"rescheduled from {old_start.astimezone(timezone.utc).isoformat()} "
+        f"rescheduled from {old_start.astimezone(UTC).isoformat()} "
         f"to {new_start.isoformat()}"
     )
     if reschedule_in.reason:
@@ -640,11 +643,11 @@ def reschedule_appointment(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="This time slot overlaps with an existing appointment.",
-            )
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Appointment could not be rescheduled due to a constraint conflict.",
-        )
+        ) from exc
 
     db.refresh(appointment)
     background_tasks.add_task(

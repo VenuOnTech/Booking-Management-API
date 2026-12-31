@@ -1,7 +1,10 @@
 from datetime import datetime
+
 from sqlalchemy import Boolean, CheckConstraint, DateTime, Integer, String, Text, func, text
 from sqlalchemy.orm import Mapped, mapped_column
+
 from app.core.database import Base
+
 
 class Service(Base):
     __tablename__ = "services"

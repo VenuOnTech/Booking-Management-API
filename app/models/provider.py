@@ -1,8 +1,10 @@
 from datetime import datetime
-from enum import StrEnum
+
 from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text, func, text
 from sqlalchemy.orm import Mapped, mapped_column
+
 from app.core.database import Base
+
 
 class Provider(Base):
     __tablename__ = "providers"

@@ -1,9 +1,11 @@
 from datetime import datetime
 from enum import StrEnum
+
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Integer, String, Text, func, text
-from sqlalchemy.orm import Mapped, mapped_column
-from app.core.database import Base
 from sqlalchemy.dialects.postgresql import ExcludeConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.database import Base
 
 
 class AppointmentStatus(StrEnum):
