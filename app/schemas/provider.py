@@ -1,4 +1,4 @@
-from datetime import datetime, time
+from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -76,8 +76,8 @@ class AvailabilityRuleCreate(BaseModel):
 
     @model_validator(mode="after")
     def check_time_order(self) -> "AvailabilityRuleCreate":
-        if self.end_time <= self.start_time:
-            raise ValueError("end_time must be after start_time.")
+        if self.end_time == self.start_time:
+            raise ValueError("end_time must differ from start_time.")
         return self
 
 
@@ -92,3 +92,45 @@ class AvailabilityRuleRead(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+
+
+class AvailabilityOverrideCreate(BaseModel):
+    start_at: datetime
+    end_at: datetime
+    is_available: bool = False
+    reason: str | None = Field(default=None, max_length=255)
+
+    @field_validator("start_at", "end_at")
+    @classmethod
+    def require_tz_and_to_utc(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(
+                "Timestamps must include a timezone offset (e.g. 'Z' or '+05:30')."
+            )
+        return value.astimezone(timezone.utc)
+
+    @model_validator(mode="after")
+    def check_order(self) -> "AvailabilityOverrideCreate":
+        if self.end_at <= self.start_at:
+            raise ValueError("end_at must be after start_at.")
+        return self
+
+
+class AvailabilityOverrideRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    provider_id: int
+    start_at: datetime
+    end_at: datetime
+    is_available: bool
+    reason: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class SlotRead(BaseModel):
+    start_at: datetime
+    end_at: datetime
+    local_start: str
+    local_end: str

@@ -7,6 +7,14 @@ from sqlalchemy.orm import Session
 from app.core.database import engine, get_db
 from app.main import app
 
+from app.core.limiter import limiter
+
+
+@pytest.fixture(autouse=True)
+def reset_rate_limiter():
+    limiter.reset()
+    yield
+    limiter.reset()
 
 @pytest.fixture()
 def db_session() -> Generator[Session, None, None]:

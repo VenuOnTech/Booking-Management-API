@@ -1,30 +1,49 @@
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.dependencies import get_current_user, require_roles
+from app.core.scheduling import (
+    compute_available_slots,
+    expire_pending_appointments,
+    fits_rule,
+)
+from app.models.appointment import Appointment, AppointmentStatus
+from app.models.availability_override import AvailabilityOverride
 from app.models.availability_rule import AvailabilityRule
 from app.models.provider import Provider
 from app.models.provider_service import ProviderService
 from app.models.service import Service
 from app.models.user import User, UserRole
 from app.schemas.provider import (
+    AvailabilityOverrideCreate,
+    AvailabilityOverrideRead,
     AvailabilityRuleCreate,
     AvailabilityRuleRead,
     ProviderCreate,
     ProviderRead,
     ProviderServiceRead,
     ProviderUpdate,
+    SlotRead,
 )
 from app.schemas.service import ServiceRead
 
 router = APIRouter(prefix="/providers", tags=["providers"])
 
 
-def _get_provider_or_404(db: Session, provider_id: int) -> Provider:
-    provider = db.get(Provider, provider_id)
+def _get_provider_or_404(
+    db: Session, provider_id: int, *, for_update: bool = False
+) -> Provider:
+    stmt = select(Provider).where(Provider.id == provider_id)
+    if for_update:
+        stmt = stmt.with_for_update()
+    provider = db.scalar(stmt)
     if provider is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -39,6 +58,22 @@ def _ensure_admin_or_owner(provider: Provider, current_user: User) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You do not have permission to manage this provider.",
         )
+
+
+def _count_upcoming_for_provider(
+    db: Session, provider_id: int, *, service_id: int | None = None
+) -> int:
+    now = datetime.now(timezone.utc)
+    stmt = select(func.count(Appointment.id)).where(
+        Appointment.provider_id == provider_id,
+        Appointment.end_at > now,
+        Appointment.status.in_(
+            (AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED)
+        ),
+    )
+    if service_id is not None:
+        stmt = stmt.where(Appointment.service_id == service_id)
+    return db.scalar(stmt) or 0
 
 
 @router.get("", response_model=list[ProviderRead])
@@ -68,7 +103,9 @@ def create_provider(
     db: Session = Depends(get_db),
     _: User = Depends(require_roles(UserRole.ADMIN)),
 ) -> Provider:
-    user = db.get(User, provider_in.user_id)
+    user = db.scalar(
+        select(User).where(User.id == provider_in.user_id).with_for_update()
+    )
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -106,10 +143,11 @@ def create_provider(
 def update_provider(
     provider_id: int,
     provider_in: ProviderUpdate,
+    force: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Provider:
-    provider = _get_provider_or_404(db, provider_id)
+    provider = _get_provider_or_404(db, provider_id, for_update=True)
     _ensure_admin_or_owner(provider, current_user)
 
     updates = provider_in.model_dump(exclude_unset=True)
@@ -126,6 +164,17 @@ def update_provider(
                 detail=f"Field '{field}' cannot be null.",
             )
 
+    if updates.get("is_active") is False and provider.is_active and not force:
+        upcoming = _count_upcoming_for_provider(db, provider_id)
+        if upcoming > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Provider has {upcoming} upcoming appointment(s). "
+                    "Pass ?force=true to deactivate anyway."
+                ),
+            )
+
     if not updates:
         return provider
 
@@ -140,10 +189,22 @@ def update_provider(
 @router.delete("/{provider_id}", status_code=status.HTTP_204_NO_CONTENT)
 def deactivate_provider(
     provider_id: int,
+    force: bool = Query(default=False),
     db: Session = Depends(get_db),
     _: User = Depends(require_roles(UserRole.ADMIN)),
 ) -> Response:
-    provider = _get_provider_or_404(db, provider_id)
+    provider = _get_provider_or_404(db, provider_id, for_update=True)
+    if provider.is_active and not force:
+        upcoming = _count_upcoming_for_provider(db, provider_id)
+        if upcoming > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Provider has {upcoming} upcoming appointment(s). "
+                    "Pass ?force=true to deactivate anyway."
+                ),
+            )
+
     provider.is_active = False
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -224,20 +285,39 @@ def add_service_to_provider(
 def remove_service_from_provider(
     provider_id: int,
     service_id: int,
+    force: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Response:
     provider = _get_provider_or_404(db, provider_id)
     _ensure_admin_or_owner(provider, current_user)
 
-    link = db.get(
-        ProviderService, {"provider_id": provider_id, "service_id": service_id}
+    link = db.scalar(
+        select(ProviderService)
+        .where(
+            ProviderService.provider_id == provider_id,
+            ProviderService.service_id == service_id,
+        )
+        .with_for_update()
     )
     if link is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Service link not found for this provider.",
         )
+
+    if not force:
+        upcoming = _count_upcoming_for_provider(
+            db, provider_id, service_id=service_id
+        )
+        if upcoming > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Provider has {upcoming} upcoming appointment(s) for this service. "
+                    "Pass ?force=true to unlink anyway."
+                ),
+            )
 
     db.delete(link)
     db.commit()
@@ -280,7 +360,18 @@ def create_availability_rule(
 
     rule = AvailabilityRule(provider_id=provider_id, **rule_in.model_dump())
     db.add(rule)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "Availability rule violated a database constraint. "
+                "If creating an overnight shift (end_time < start_time), "
+                "drop the existing end_time > start_time CHECK constraint via Alembic first."
+            ),
+        )
     db.refresh(rule)
     return rule
 
@@ -292,19 +383,217 @@ def create_availability_rule(
 def deactivate_availability_rule(
     provider_id: int,
     rule_id: int,
+    force: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> Response:
     provider = _get_provider_or_404(db, provider_id)
     _ensure_admin_or_owner(provider, current_user)
 
-    rule = db.get(AvailabilityRule, rule_id)
-    if rule is None or rule.provider_id != provider_id:
+    rule = db.scalar(
+        select(AvailabilityRule)
+        .where(
+            AvailabilityRule.id == rule_id,
+            AvailabilityRule.provider_id == provider_id,
+        )
+        .with_for_update()
+    )
+    if rule is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Availability rule not found for this provider.",
         )
 
+    if rule.is_active and not force:
+        now = datetime.now(timezone.utc)
+        tz = ZoneInfo(provider.timezone)
+        upcoming_rows = list(
+            db.scalars(
+                select(Appointment).where(
+                    Appointment.provider_id == provider_id,
+                    Appointment.end_at > now,
+                    Appointment.status.in_(
+                        (AppointmentStatus.PENDING, AppointmentStatus.CONFIRMED)
+                    ),
+                )
+            ).all()
+        )
+        affected = sum(
+            1 for appt in upcoming_rows if fits_rule(appt.start_at, appt.end_at, rule, tz)
+        )
+        if affected > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"{affected} upcoming appointment(s) fall inside this availability rule. "
+                    "Pass ?force=true to deactivate anyway."
+                ),
+            )
+
     rule.is_active = False
     db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get(
+    "/{provider_id}/overrides",
+    response_model=list[AvailabilityOverrideRead],
+)
+def list_provider_overrides(
+    provider_id: int,
+    from_at: datetime | None = Query(default=None),
+    to_at: datetime | None = Query(default=None),
+    db: Session = Depends(get_db),
+) -> list[AvailabilityOverride]:
+    _get_provider_or_404(db, provider_id)
+    stmt = select(AvailabilityOverride).where(
+        AvailabilityOverride.provider_id == provider_id
+    )
+    if from_at is not None:
+        if from_at.tzinfo is None or from_at.utcoffset() is None:
+            raise HTTPException(status_code=422, detail="from_at must include a timezone offset.")
+        stmt = stmt.where(AvailabilityOverride.end_at > from_at.astimezone(timezone.utc))
+    if to_at is not None:
+        if to_at.tzinfo is None or to_at.utcoffset() is None:
+            raise HTTPException(status_code=422, detail="to_at must include a timezone offset.")
+        stmt = stmt.where(AvailabilityOverride.start_at < to_at.astimezone(timezone.utc))
+    stmt = stmt.order_by(AvailabilityOverride.start_at.asc())
+    return list(db.scalars(stmt).all())
+
+
+@router.post(
+    "/{provider_id}/overrides",
+    response_model=AvailabilityOverrideRead,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_provider_override(
+    provider_id: int,
+    override_in: AvailabilityOverrideCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> AvailabilityOverride:
+    provider = _get_provider_or_404(db, provider_id)
+    _ensure_admin_or_owner(provider, current_user)
+
+    ov = AvailabilityOverride(provider_id=provider_id, **override_in.model_dump())
+    db.add(ov)
+    db.commit()
+    db.refresh(ov)
+    return ov
+
+
+@router.delete(
+    "/{provider_id}/overrides/{override_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+def delete_provider_override(
+    provider_id: int,
+    override_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    provider = _get_provider_or_404(db, provider_id)
+    _ensure_admin_or_owner(provider, current_user)
+
+    ov = db.scalar(
+        select(AvailabilityOverride).where(
+            AvailabilityOverride.id == override_id,
+            AvailabilityOverride.provider_id == provider_id,
+        )
+    )
+    if ov is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Availability override not found for this provider.",
+        )
+
+    db.delete(ov)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/{provider_id}/slots", response_model=list[SlotRead])
+def list_available_slots(
+    provider_id: int,
+    service_id: int = Query(...),
+    target_date: date = Query(..., alias="date"),
+    step_minutes: int | None = Query(default=None, ge=5, le=240),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    provider = _get_provider_or_404(db, provider_id)
+    if not provider.is_active:
+        return []
+
+    service = db.get(Service, service_id)
+    if service is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Service not found.",
+        )
+    if not service.is_active:
+        return []
+
+    offered = db.get(
+        ProviderService, {"provider_id": provider.id, "service_id": service.id}
+    )
+    if offered is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Provider does not offer this service.",
+        )
+
+    now = datetime.now(timezone.utc)
+    expire_pending_appointments(db, provider_id=provider.id, now=now)
+
+    tz = ZoneInfo(provider.timezone)
+    window_start = datetime.combine(
+        target_date - timedelta(days=1), time.min, tzinfo=tz
+    ).astimezone(timezone.utc)
+    window_end = datetime.combine(
+        target_date + timedelta(days=2), time.min, tzinfo=tz
+    ).astimezone(timezone.utc)
+
+    rules = list(
+        db.scalars(
+            select(AvailabilityRule).where(
+                AvailabilityRule.provider_id == provider.id,
+                AvailabilityRule.is_active.is_(True),
+            )
+        ).all()
+    )
+    overrides = list(
+        db.scalars(
+            select(AvailabilityOverride).where(
+                AvailabilityOverride.provider_id == provider.id,
+                AvailabilityOverride.start_at < window_end,
+                AvailabilityOverride.end_at > window_start,
+            )
+        ).all()
+    )
+    busy = list(
+        db.scalars(
+            select(Appointment).where(
+                Appointment.provider_id == provider.id,
+                Appointment.status != AppointmentStatus.CANCELLED,
+                Appointment.start_at < window_end,
+                Appointment.end_at > window_start,
+            )
+        ).all()
+    )
+
+    resolved_step = step_minutes or min(
+        settings.default_slot_step_minutes, service.duration_minutes
+    )
+    return compute_available_slots(
+        target_date=target_date,
+        tz=tz,
+        rules=rules,
+        overrides=overrides,
+        busy_appointments=busy,
+        duration_minutes=service.duration_minutes,
+        step_minutes=resolved_step,
+        buffer_minutes=settings.buffer_minutes,
+        now=now,
+        min_lead_time_minutes=settings.min_lead_time_minutes,
+        max_booking_horizon_days=settings.max_booking_horizon_days,
+    )

@@ -1,12 +1,10 @@
 (() => {
   "use strict";
 
-  const TOKEN_KEY = "booking_api_token";
   const WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-  const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+  const priceFormatters = new Map();
 
   const state = {
-    token: localStorage.getItem(TOKEN_KEY) || null,
     user: null,
     services: [],
     providers: [],
@@ -14,7 +12,10 @@
     selectedProviderId: null,
     selectedServiceId: null,
     appointments: [],
+    nextCursor: null,
     activeTab: "browse",
+    pendingIdempotencyKey: null,
+    pendingPayloadFingerprint: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -40,8 +41,25 @@
     return el;
   }
 
-  function formatPrice(cents) {
-    return usd.format((Number(cents) || 0) / 100);
+  function makeIdempotencyKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  }
+
+  function formatPrice(cents, currency = "USD") {
+    const code = (currency || "USD").toUpperCase();
+    let fmt = priceFormatters.get(code);
+    if (!fmt) {
+      try {
+        fmt = new Intl.NumberFormat(undefined, { style: "currency", currency: code });
+      } catch {
+        fmt = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+      }
+      priceFormatters.set(code, fmt);
+    }
+    return fmt.format((Number(cents) || 0) / 100);
   }
 
   function formatTimeShort(t) {
@@ -71,6 +89,13 @@
     if (Number.isNaN(s.getTime()) || Number.isNaN(e.getTime())) return "";
     const hhmm = (d) => `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
     return `${s.toISOString().slice(0, 10)} ${hhmm(s)}–${hhmm(e)} UTC`;
+  }
+
+  function toDatetimeLocalValue(isoStr) {
+    const d = new Date(isoStr);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   function nextWednesdayLocalInput() {
@@ -121,13 +146,13 @@
     el.textContent = message;
   }
 
-  async function apiFetch(path, { method = "GET", json, form, auth = true } = {}) {
-    const headers = { Accept: "application/json" };
+  async function apiFetch(
+    path,
+    { method = "GET", json, form, headers: extraHeaders = {}, suppressAuthClear = false } = {}
+  ) {
+    const headers = { Accept: "application/json", ...extraHeaders };
     let body;
 
-    if (auth && state.token) {
-      headers.Authorization = `Bearer ${state.token}`;
-    }
     if (json !== undefined) {
       headers["Content-Type"] = "application/json";
       body = JSON.stringify(json);
@@ -136,7 +161,12 @@
       body = new URLSearchParams(form).toString();
     }
 
-    const res = await fetch(path, { method, headers, body });
+    const res = await fetch(path, {
+      method,
+      headers,
+      body,
+      credentials: "same-origin",
+    });
     const text = await res.text();
     let data = null;
     if (text) {
@@ -148,8 +178,8 @@
     }
 
     if (!res.ok) {
-      if (res.status === 401 && auth && state.token) {
-        clearSession();
+      if (res.status === 401 && !suppressAuthClear && state.user) {
+        clearLocalSession();
       }
       const err = new Error(extractError(data, res.status));
       err.status = res.status;
@@ -158,16 +188,10 @@
     return data;
   }
 
-  function setSession(token) {
-    state.token = token;
-    localStorage.setItem(TOKEN_KEY, token);
-  }
-
-  function clearSession() {
-    state.token = null;
+  function clearLocalSession() {
     state.user = null;
     state.appointments = [];
-    localStorage.removeItem(TOKEN_KEY);
+    state.nextCursor = null;
     renderAuthUI();
     if (state.activeTab !== "browse") switchTab("browse");
   }
@@ -196,7 +220,7 @@
     $("panelAppointments").classList.toggle("hidden", !isAppt);
     $("panelManage").classList.toggle("hidden", !isManage);
 
-    if (isAppt && state.user) loadAppointments();
+    if (isAppt && state.user) loadAppointments({ reset: true });
     if (isManage) renderManageForms();
   }
 
@@ -225,7 +249,7 @@
     const dot = $("healthDot");
     const label = $("healthLabel");
     try {
-      await apiFetch("/health", { auth: false });
+      await apiFetch("/ready", { suppressAuthClear: true });
       dot.className = "dot ok";
       label.textContent = "API online";
     } catch {
@@ -235,12 +259,8 @@
   }
 
   async function restoreSession() {
-    if (!state.token) {
-      renderAuthUI();
-      return;
-    }
     try {
-      state.user = await apiFetch("/auth/me");
+      state.user = await apiFetch("/auth/me", { suppressAuthClear: true });
     } catch {
       state.user = null;
     }
@@ -266,8 +286,7 @@
       return;
     }
 
-    const displayRole =
-      state.user.role === "admin" ? "admin" : getMyProvider() ? "provider" : state.user.role;
+    const displayRole = state.user.role;
 
     area.appendChild(
       h(
@@ -282,8 +301,13 @@
         className: "btn btn-ghost",
         type: "button",
         text: "Sign out",
-        onClick: () => {
-          clearSession();
+        onClick: async () => {
+          try {
+            await apiFetch("/auth/logout", { method: "POST", suppressAuthClear: true });
+          } catch {
+            // Even if session already expired, clear local UI state
+          }
+          clearLocalSession();
           showBanner("globalBanner", "Signed out.", "success");
           setTimeout(() => showBanner("globalBanner", ""), 2500);
         },
@@ -295,8 +319,8 @@
   async function loadCatalog() {
     try {
       const [services, providers] = await Promise.all([
-        apiFetch("/services", { auth: false }),
-        apiFetch("/providers", { auth: false }),
+        apiFetch("/services", { suppressAuthClear: true }),
+        apiFetch("/providers", { suppressAuthClear: true }),
       ]);
       state.services = Array.isArray(services) ? services : [];
       state.providers = Array.isArray(providers) ? providers : [];
@@ -304,8 +328,8 @@
       const metaEntries = await Promise.all(
         state.providers.map(async (p) => {
           const [svcRes, avRes] = await Promise.allSettled([
-            apiFetch(`/providers/${p.id}/services`, { auth: false }),
-            apiFetch(`/providers/${p.id}/availability`, { auth: false }),
+            apiFetch(`/providers/${p.id}/services`, { suppressAuthClear: true }),
+            apiFetch(`/providers/${p.id}/availability`, { suppressAuthClear: true }),
           ]);
           const linked = svcRes.status === "fulfilled" && Array.isArray(svcRes.value) ? svcRes.value : [];
           const avail = avRes.status === "fulfilled" && Array.isArray(avRes.value) ? avRes.value : [];
@@ -358,7 +382,7 @@
               "div",
               { className: "item-title-row" },
               h("h3", { className: "item-title", text: s.name }),
-              h("span", { className: "item-price", text: formatPrice(s.price_cents) })
+              h("span", { className: "item-price", text: formatPrice(s.price_cents, s.currency) })
             ),
             h("p", {
               className: "item-desc",
@@ -453,13 +477,71 @@
       sSel.appendChild(
         h("option", {
           value: String(s.id),
-          text: `${s.name} — ${s.duration_minutes} min · ${formatPrice(s.price_cents)}`,
+          text: `${s.name} — ${s.duration_minutes} min · ${formatPrice(s.price_cents, s.currency)}`,
           selected: s.id === state.selectedServiceId,
         })
       );
     }
 
     updateBookingHints();
+    loadSuggestedSlots();
+  }
+
+  function ensureSlotsContainer() {
+    let box = $("suggestedSlots");
+    if (!box) {
+      const anchor = $("bookStartPreview");
+      if (!anchor || !anchor.parentNode) return null;
+      box = h("div", { id: "suggestedSlots", className: "chip-row" });
+      anchor.parentNode.insertBefore(box, anchor.nextSibling);
+    }
+    return box;
+  }
+
+  async function loadSuggestedSlots() {
+    const box = ensureSlotsContainer();
+    if (!box) return;
+    box.innerHTML = "";
+
+    const pId = Number($("bookProvider").value);
+    const sId = Number($("bookService").value);
+    const dtVal = $("bookStartAt").value;
+    if (!pId || !sId || !dtVal) return;
+
+    const dateStr = dtVal.slice(0, 10);
+    const meta = state.providerMeta.get(pId);
+    if (meta && !meta.serviceIds.has(sId)) return;
+
+    const provider = state.providers.find((p) => p.id === pId);
+    const tz = provider ? provider.timezone : "UTC";
+
+    try {
+      const slots = await apiFetch(
+        `/providers/${pId}/slots?service_id=${encodeURIComponent(sId)}&date=${encodeURIComponent(dateStr)}`,
+        { suppressAuthClear: true }
+      );
+      if (!Array.isArray(slots) || !slots.length) {
+        box.appendChild(h("span", { className: "field-hint", text: `No open slots on ${dateStr}.` }));
+        return;
+      }
+      const visible = slots.slice(0, 12);
+      for (const slot of visible) {
+        box.appendChild(
+          h("button", {
+            type: "button",
+            className: "chip",
+            text: formatInZone(slot.start_at, tz).split(", ").slice(-1)[0],
+            title: `${slot.local_start} (${tz})`,
+            onClick: () => {
+              $("bookStartAt").value = toDatetimeLocalValue(slot.start_at);
+              updateBookingHints();
+            },
+          })
+        );
+      }
+    } catch {
+      // Quietly omit slot hints if endpoint returns a conflict
+    }
   }
 
   function updateBookingHints() {
@@ -487,21 +569,30 @@
   }
 
   /* Appointments */
-  async function loadAppointments() {
+  async function loadAppointments({ reset = true } = {}) {
     const box = $("appointmentsList");
-    box.innerHTML = "";
-    box.appendChild(h("p", { className: "muted", text: "Loading appointments..." }));
+    if (reset) {
+      state.appointments = [];
+      state.nextCursor = null;
+      box.innerHTML = "";
+      box.appendChild(h("p", { className: "muted", text: "Loading appointments..." }));
+    }
     showBanner("apptFeedback", "");
 
+    const params = new URLSearchParams();
     const statusFilter = $("filterStatus").value;
-    const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+    if (statusFilter) params.set("status", statusFilter);
+    if (!reset && state.nextCursor) params.set("cursor", state.nextCursor);
+    const qs = params.toString() ? `?${params.toString()}` : "";
 
     try {
-      const list = await apiFetch(`/appointments${qs}`);
-      state.appointments = Array.isArray(list) ? list : [];
+      const data = await apiFetch(`/appointments${qs}`);
+      const items = Array.isArray(data) ? data : (data?.items || []);
+      state.nextCursor = Array.isArray(data) ? null : (data?.next_cursor || null);
+      state.appointments = reset ? items : state.appointments.concat(items);
       renderAppointments();
     } catch (err) {
-      box.innerHTML = "";
+      if (reset) box.innerHTML = "";
       showBanner("apptFeedback", err.message, "error");
     }
   }
@@ -568,7 +659,7 @@
               { className: "appt-title" },
               h("span", { text: svc ? svc.name : `Service #${appt.service_id}` }),
               h("span", { className: `status-badge status-${appt.status}`, text: appt.status }),
-              h("span", { className: "chip", text: formatPrice(appt.price_cents) })
+              h("span", { className: "chip", text: formatPrice(appt.price_cents, appt.currency) })
             ),
             h("div", {
               className: "appt-meta",
@@ -583,6 +674,17 @@
         )
       );
     }
+
+    if (state.nextCursor) {
+      box.appendChild(
+        h("button", {
+          className: "btn btn-ghost",
+          type: "button",
+          text: "Load more",
+          onClick: () => loadAppointments({ reset: false }),
+        })
+      );
+    }
   }
 
   async function updateAppointmentStatus(id, status) {
@@ -590,7 +692,7 @@
     try {
       await apiFetch(`/appointments/${id}/status`, { method: "PATCH", json: { status } });
       showBanner("apptFeedback", `Appointment #${id} updated to "${status}".`, "success");
-      await loadAppointments();
+      await loadAppointments({ reset: true });
     } catch (err) {
       showBanner("apptFeedback", `HTTP ${err.status || ""}: ${err.message}`, "error");
     }
@@ -638,31 +740,35 @@
       state.selectedProviderId = Number(e.target.value);
       renderCatalog();
       updateBookingHints();
+      loadSuggestedSlots();
     });
     $("bookService").addEventListener("change", (e) => {
       state.selectedServiceId = Number(e.target.value);
       renderCatalog();
       updateBookingHints();
+      loadSuggestedSlots();
     });
-    $("bookStartAt").addEventListener("input", updateBookingHints);
+    $("bookStartAt").addEventListener("input", () => {
+      updateBookingHints();
+      loadSuggestedSlots();
+    });
 
-    $("filterStatus").addEventListener("change", loadAppointments);
-    $("btnRefreshAppts").addEventListener("click", loadAppointments);
+    $("filterStatus").addEventListener("change", () => loadAppointments({ reset: true }));
+    $("btnRefreshAppts").addEventListener("click", () => loadAppointments({ reset: true }));
 
     $("formLogin").addEventListener("submit", async (e) => {
       e.preventDefault();
       showBanner("authError", "");
       try {
-        const data = await apiFetch("/auth/login", {
+        await apiFetch("/auth/login", {
           method: "POST",
-          auth: false,
+          suppressAuthClear: true,
           form: {
             username: $("loginEmail").value.trim(),
             password: $("loginPassword").value,
           },
         });
-        setSession(data.access_token);
-        state.user = await apiFetch("/auth/me");
+        state.user = await apiFetch("/auth/me", { suppressAuthClear: true });
         closeAuthModal();
         renderAuthUI();
         showBanner("globalBanner", `Signed in as ${state.user.email}.`, "success");
@@ -681,16 +787,15 @@
       try {
         await apiFetch("/auth/register", {
           method: "POST",
-          auth: false,
+          suppressAuthClear: true,
           json: { email, full_name, password },
         });
-        const loginData = await apiFetch("/auth/login", {
+        await apiFetch("/auth/login", {
           method: "POST",
-          auth: false,
+          suppressAuthClear: true,
           form: { username: email, password },
         });
-        setSession(loginData.access_token);
-        state.user = await apiFetch("/auth/me");
+        state.user = await apiFetch("/auth/me", { suppressAuthClear: true });
         closeAuthModal();
         renderAuthUI();
         showBanner("globalBanner", `Account created and signed in as ${state.user.email}.`, "success");
@@ -714,17 +819,29 @@
         start_at: toOffsetIso($("bookStartAt").value),
         notes: $("bookNotes").value.trim() || null,
       };
+      const fingerprint = JSON.stringify(payload);
+      if (state.pendingPayloadFingerprint !== fingerprint || !state.pendingIdempotencyKey) {
+        state.pendingPayloadFingerprint = fingerprint;
+        state.pendingIdempotencyKey = makeIdempotencyKey();
+      }
 
       const btn = $("btnBookSubmit");
       btn.disabled = true;
       try {
-        const created = await apiFetch("/appointments", { method: "POST", json: payload });
+        const created = await apiFetch("/appointments", {
+          method: "POST",
+          json: payload,
+          headers: { "Idempotency-Key": state.pendingIdempotencyKey },
+        });
+        state.pendingIdempotencyKey = null;
+        state.pendingPayloadFingerprint = null;
         showBanner(
           "bookingFeedback",
-          `Booked #${created.id} (${created.status}) — ${formatPrice(created.price_cents)}. Stored as ${created.start_at}.`,
+          `Booked #${created.id} (${created.status}) — ${formatPrice(created.price_cents, created.currency)}. Stored as ${created.start_at}.`,
           "success"
         );
         $("bookNotes").value = "";
+        loadSuggestedSlots();
       } catch (err) {
         showBanner("bookingFeedback", `HTTP ${err.status || ""}: ${err.message}`, "error");
       } finally {
@@ -735,6 +852,7 @@
     $("formAddService").addEventListener("submit", async (e) => {
       e.preventDefault();
       showBanner("manageFeedback", "");
+      const currencyEl = $("svcCurrency");
       try {
         const svc = await apiFetch("/services", {
           method: "POST",
@@ -743,6 +861,7 @@
             description: $("svcDesc").value.trim() || null,
             duration_minutes: Number($("svcDuration").value),
             price_cents: Number($("svcPriceCents").value),
+            currency: currencyEl ? currencyEl.value.trim().toUpperCase() || "USD" : "USD",
           },
         });
         showBanner("manageFeedback", `Service #${svc.id} ("${svc.name}") created.`, "success");
@@ -817,6 +936,7 @@
     await checkHealth();
     await Promise.all([loadCatalog(), restoreSession()]);
     updateBookingHints();
+    loadSuggestedSlots();
   }
 
   init();

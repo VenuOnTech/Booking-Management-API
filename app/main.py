@@ -5,20 +5,26 @@ import uuid
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.database import get_db
+from app.core.limiter import limiter
 from app.routers.appointments import router as appointments_router
 from app.routers.auth import router as auth_router
 from app.routers.providers import router as providers_router
 from app.routers.services import router as services_router
 
 app = FastAPI(title=settings.app_name, version=settings.app_version, debug=settings.debug)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 api_logger = logging.getLogger("api")
 if not api_logger.handlers:
@@ -28,6 +34,29 @@ if not api_logger.handlers:
     api_logger.setLevel(logging.INFO)
     api_logger.propagate = False
 
+DOCS_PATHS = ("/docs", "/redoc", "/openapi.json")
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    if not request.url.path.startswith(DOCS_PATHS):
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; "
+            "base-uri 'self'; form-action 'self'",
+        )
+    if settings.env == "production" or settings.cookie_secure:
+        response.headers.setdefault(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        )
+    return response
+
 
 @app.middleware("http")
 async def request_logging_middleware(request: Request, call_next):
@@ -36,7 +65,6 @@ async def request_logging_middleware(request: Request, call_next):
     request.state.request_id = request_id
     start = time.perf_counter()
     status_code = 500
-    response = None
 
     try:
         response = await call_next(request)
@@ -57,6 +85,16 @@ async def request_logging_middleware(request: Request, call_next):
                 }
             )
         )
+
+
+if settings.cors_origin_list:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "Idempotency-Key", "X-Request-ID"],
+    )
 
 
 @app.get("/live", tags=["Health"])
