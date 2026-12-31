@@ -1,32 +1,91 @@
-from fastapi import Depends, FastAPI, HTTPException, status
+import json
+import logging
+import time
+import uuid
+from pathlib import Path
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+
 from app.core.config import settings
 from app.core.database import get_db
-from app.routers.auth import router as auth_router
-from app.routers.services import router as services_router
-from app.routers.providers import router as providers_router
 from app.routers.appointments import router as appointments_router
-from pathlib import Path
-from fastapi.staticfiles import StaticFiles
+from app.routers.auth import router as auth_router
+from app.routers.providers import router as providers_router
+from app.routers.services import router as services_router
 
 app = FastAPI(title=settings.app_name, version=settings.app_version, debug=settings.debug)
+
+api_logger = logging.getLogger("api")
+if not api_logger.handlers:
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    api_logger.addHandler(handler)
+    api_logger.setLevel(logging.INFO)
+    api_logger.propagate = False
+
+
+@app.middleware("http")
+async def request_logging_middleware(request: Request, call_next):
+    incoming_id = request.headers.get("x-request-id", "").strip()
+    request_id = incoming_id[:64] if incoming_id else uuid.uuid4().hex
+    request.state.request_id = request_id
+    start = time.perf_counter()
+    status_code = 500
+    response = None
+
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        response.headers["X-Request-ID"] = request_id
+        return response
+    finally:
+        duration_ms = round((time.perf_counter() - start) * 1000, 2)
+        api_logger.info(
+            json.dumps(
+                {
+                    "event": "http_request",
+                    "request_id": request_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": status_code,
+                    "duration_ms": duration_ms,
+                }
+            )
+        )
+
+
+@app.get("/live", tags=["Health"])
+def live() -> dict[str, str]:
+    return {"status": "alive"}
+
+
+@app.get("/ready", tags=["Health"])
+def ready(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "ready", "database": "ok"}
+    except SQLAlchemyError:
+        api_logger.exception(json.dumps({"event": "readiness_check_failed"}))
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "database": "unavailable"},
+        )
+
+
+@app.get("/health", tags=["Health"])
+def health(db: Session = Depends(get_db)):
+    return ready(db)
+
+
 app.include_router(auth_router)
 app.include_router(services_router)
 app.include_router(providers_router)
 app.include_router(appointments_router)
-
-@app.get("/health", tags=["Health"])
-def check_database_connection(db: Session = Depends(get_db)):
-    try:
-        db.execute(text("SELECT 1"))
-        return {"status": "ok", "message": "Database connection successful"}
-    except SQLAlchemyError:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Database unavailable"
-        )
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 if FRONTEND_DIR.is_dir():
