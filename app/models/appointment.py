@@ -29,6 +29,10 @@ class Appointment(Base):
             using="gist",
             where=text("status IN ('pending', 'confirmed')"),
         ),
+        CheckConstraint(
+            "char_length(currency) = 3 AND currency = upper(currency)",
+            name="ck_appointments_currency_iso3",
+        )
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -60,4 +64,15 @@ class Appointment(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="USD",
+        server_default="USD",
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        index=True,
     )

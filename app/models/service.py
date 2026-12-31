@@ -8,6 +8,10 @@ class Service(Base):
     __table_args__ = (
         CheckConstraint("duration_minutes > 0", name="check_duration_positive"),
         CheckConstraint("price_cents >= 0", name="check_price_non_negative"),
+        CheckConstraint(
+            "char_length(currency) = 3 AND currency = upper(currency)",
+            name="ck_services_currency_iso3",
+        )
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -26,4 +30,10 @@ class Service(Base):
         nullable=False,
         server_default=func.now(),
         onupdate=func.now(),
+    )
+    currency: Mapped[str] = mapped_column(
+        String(3),
+        nullable=False,
+        default="USD",
+        server_default="USD",
     )
